@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>System design sample: cache-aside read and autoscaling</title>
+<style>
+  html,body{margin:0;height:100%;background:#F5F3EE;display:flex;align-items:center;justify-content:center;overflow:hidden}
+  canvas{max-width:100vw;max-height:100vh;display:block}
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script>
+/* Isometric system-design sample, original drawings. 18 s.
+   Read 1 misses the cache and goes to the database; the result is written to the cache.
+   Read 2 hits the cache. A traffic surge fills the queue; a fourth API server is added and the queue drains.
+   All timing is illustrative; no latency numbers are claimed. */
+const Q = new URLSearchParams(location.search);
+const ASPECT = Q.get('aspect') === '9:16' ? '9:16' : '16:9';
+const W = ASPECT === '9:16' ? 1080 : 1920, H = ASPECT === '9:16' ? 1920 : 1080, PORTRAIT = H > W;
+const cv = document.getElementById('stage'); cv.width = W; cv.height = H; const ctx = cv.getContext('2d');
+const DURATION = 18, FPS = 30;
+const SAFE = PORTRAIT ? {l:72,r:1008,t:140,b:1700} : {l:96,r:1824,t:72,b:988};
+const FONT = '"Inter","Helvetica Neue",Arial,sans-serif', MONO = '"JetBrains Mono","SF Mono",Menlo,Consolas,monospace';
+const C = { bg:'#F5F3EE', grid:'#E3DFD6', ink:'#1F2430', sub:'#5C6270', link:'#B9B3A6',
+  compute:['#7FA4FF','#5B8CFF','#3E68D8'], cache:['#FF9384','#FF6B5B','#D9483A'], db:['#5FD6C6','#22B8A6','#178C7E'],
+  lb:['#FFD27A','#FFB23F','#D98C1C'], client:['#B4A8FF','#8E7CFF','#6A58D9'], queue:['#E9E5DC','#D7D1C4','#BDB6A6'],
+  req:'#1F2430', miss:'#E5484D', hit:'#2FB344', resp:'#2FB344', glow:'rgba(91,140,255,0.35)' };
+const clamp=(v,a=0,b=1)=>Math.max(a,Math.min(b,v)), lerp=(a,b,u)=>a+(b-a)*u, seg=(t,a,b)=>clamp((t-a)/(b-a));
+const ease=u=>u<.5?4*u*u*u:1-Math.pow(-2*u+2,3)/2, easeOut=u=>1-Math.pow(1-u,3);
+const backOut=u=>{const c=1.70158;return 1+(c+1)*Math.pow(u-1,3)+c*Math.pow(u-1,2);};
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;}}
+
+// ---------- isometric projection ----------
+const COS = Math.cos(Math.PI/6), SIN = Math.sin(Math.PI/6);
+let S = 60, OX = 0, OY = 0;
+const iso = (x,y,z=0)=>[OX + (x - y)*COS*S, OY + (x + y)*SIN*S - z*S];
+
+// ---------- topology (iso grid units). Portrait uses a vertical diamond flow ----------
+const N = PORTRAIT ? {
+  client:{x:0,y:0,label:'Client'}, lb:{x:3,y:3,label:'Load balancer'},
+  api1:{x:7.5,y:4.5,label:'API 1'}, api2:{x:6,y:6,label:'API 2'}, api3:{x:4.5,y:7.5,label:'API 3'}, api4:{x:3,y:9,label:'API 4'},
+  cache:{x:11,y:8.5,label:'Cache'}, db:{x:8.5,y:11,label:'Database'}
+} : (()=>{
+  // landscape: lay nodes out in (u = screen-right, v = screen-down) and convert to iso x,y
+  const uv = { client:[0,0,'Client'], lb:[3.2,0,'Load balancer'], api1:[7,-4.2,'API 1'], api2:[7,-1.4,'API 2'], api3:[7,1.4,'API 3'], api4:[7,4.2,'API 4'],
+               cache:[11.4,-2.4,'Cache'], db:[11.4,2.4,'Database'] };
+  const out={}; for(const k in uv){ const [u0,v,label]=uv[k]; const u=u0*1.4; out[k]={x:u+v+6, y:v-u+20, label}; } return out;
+})();
+// fit all nodes into the drawing region (below the title band)
+(function fit(){
+  const pts=[]; for(const k in N){ const n=N[k]; for(const [dx,dy] of [[0,0],[1.6,1.6]]){ pts.push([(n.x+dx-(n.y+dy))*COS, (n.x+dx+n.y+dy)*SIN]); pts.push([(n.x+dx-(n.y+dy))*COS, (n.x+dx+n.y+dy)*SIN-2.0]); } }
+  const xs=pts.map(p=>p[0]), ys=pts.map(p=>p[1]);
+  const minX=Math.min(...xs), maxX=Math.max(...xs), minY=Math.min(...ys), maxY=Math.max(...ys);
+  const box = PORTRAIT ? {l:110,r:970,t:430,b:1300} : {l:140,r:1780,t:250,b:800}; // keep y > 900 (16:9) / > 1480 (9:16) free for burned-in captions
+  S = Math.min((box.r-box.l)/(maxX-minX), (box.b-box.t)/(maxY-minY));
+  OX = box.l + ((box.r-box.l) - (maxX-minX)*S)/2 - minX*S;
+  OY = box.t + ((box.b-box.t) - (maxY-minY)*S)/2 - minY*S;
+})();
+const CEN = k => [N[k].x+0.8, N[k].y+0.8];
+const QSTEP = PORTRAIT ? 0.3 : 0.42;   // centre of a 1.6 x 1.6 footprint
+
+// ---------- primitives ----------
+function poly(pts, fill, stroke){ ctx.beginPath(); pts.forEach((p,i)=>i?ctx.lineTo(...p):ctx.moveTo(...p)); ctx.closePath(); ctx.fillStyle=fill; ctx.fill(); if(stroke){ctx.strokeStyle=stroke; ctx.lineWidth=1.5; ctx.stroke();} }
+function prism(x,y,z,w,d,h,[top,left,right]){
+  const A=iso(x,y+d,z), B=iso(x+w,y+d,z), Cc=iso(x+w,y,z), Bt=iso(x+w,y+d,z+h), At=iso(x,y+d,z+h), Ct=iso(x+w,y,z+h), Dt=iso(x,y,z+h);
+  poly([A,B,Bt,At], left);           // face toward +y (lower-left)
+  poly([B,Cc,Ct,Bt], right);         // face toward +x (lower-right)
+  poly([Dt,Ct,Bt,At], top);          // top
+}
+function shadowAt(x,y,w,d,a=0.18){ ctx.save(); ctx.globalAlpha=a; poly([iso(x+0.15,y+0.25),iso(x+w+0.25,y+0.25),iso(x+w+0.25,y+d+0.3),iso(x+0.15,y+d+0.3)], '#7A7262'); ctx.restore(); }
+function isoEllipse(cx,cy,z,r){ const [X,Y]=iso(cx,cy,z); ctx.beginPath(); ctx.ellipse(X,Y,r*1.2247*S,r*0.7071*S,0,0,Math.PI*2); }
+
+let TEXTS=[];
+function text(str,x,y,{size=30,weight=600,color=C.ink,align='center',alpha=1,font=FONT}={}){
+  if(alpha<=0.01) return 0; ctx.save(); ctx.globalAlpha=alpha; ctx.font=`${weight} ${size}px ${font}`; ctx.fillStyle=color; ctx.textAlign=align; ctx.textBaseline='middle'; ctx.fillText(str,x,y);
+  const w=ctx.measureText(str).width; ctx.restore(); const x0=align==='center'?x-w/2:align==='right'?x-w:x; if(alpha>=0.45) TEXTS.push({text:str,x:x0,y:y-size*0.6,w,h:size*1.2}); return w;
+}
+function chip(str,x,y,bg,alpha,size=28){
+  if(alpha<=0.01) return; ctx.save(); ctx.globalAlpha=alpha; ctx.font=`800 ${size}px ${FONT}`; const w=ctx.measureText(str).width+28, h=size+16;
+  ctx.fillStyle=bg; ctx.beginPath(); ctx.roundRect(x-w/2,y-h/2,w,h,h/2); ctx.fill(); ctx.restore(); text(str,x,y,{size,weight:800,color:'#FFFFFF',alpha});
+}
+
+// ---------- components ----------
+function rise(k, t, t0){ return backOut(seg(t, t0, t0+0.6)); }
+function server(n, r, active){
+  const h=0.45; for(let i=0;i<3;i++){ prism(n.x+0.1, n.y+0.1, i*0.55*r, 1.4, 1.4, h*r, C.compute);
+    // LEDs on the +x face
+    for(let j=0;j<3;j++){ const [X,Y]=iso(n.x+1.5, n.y+0.35+j*0.3, i*0.55*r+0.22*r); ctx.fillStyle = (active && j===((i+Math.floor(active*8))%3)) ? '#B6FF8F' : '#DDE7FF'; ctx.beginPath(); ctx.arc(X,Y,Math.max(2,S*0.05),0,Math.PI*2); ctx.fill(); } }
+}
+function database(n, r){
+  const cx=n.x+0.8, cy=n.y+0.8, rad=0.7;
+  for(let i=0;i<3;i++){ const z0=i*0.5*r, z1=z0+0.42*r; const [X0,Y0]=iso(cx,cy,z0), [X1,Y1]=iso(cx,cy,z1);
+    ctx.fillStyle=C.db[2]; ctx.beginPath(); ctx.ellipse(X0,Y0,rad*1.2247*S,rad*0.7071*S,0,0,Math.PI); ctx.lineTo(X1-rad*1.2247*S,Y1); ctx.ellipse(X1,Y1,rad*1.2247*S,rad*0.7071*S,0,Math.PI,0,true); ctx.closePath(); ctx.fill();
+    const g=ctx.createLinearGradient(X0-rad*1.22*S,0,X0+rad*1.22*S,0); g.addColorStop(0,C.db[1]); g.addColorStop(1,C.db[2]); ctx.fillStyle=g; ctx.fill();
+    isoEllipse(cx,cy,z1,rad); ctx.fillStyle=C.db[0]; ctx.fill(); }
+}
+function cache(n, r, flash){
+  for(let i=0;i<4;i++){ prism(n.x+0.1, n.y+0.1, i*0.32*r, 1.4, 1.4, 0.24*r, flash>0 && i===3 ? ['#FFE0DA',C.cache[1],C.cache[2]] : C.cache); }
+}
+function balancer(n, r){
+  prism(n.x+0.1,n.y+0.1,0,1.4,1.4,0.35*r,C.lb);
+  // arrow fan on top
+  const [X,Y]=iso(n.x+0.8,n.y+0.8,0.36*r); ctx.save(); ctx.strokeStyle='#FFFFFF'; ctx.lineWidth=Math.max(2,S*0.06); ctx.lineCap='round';
+  for(const a of [-0.5,0,0.5]){ ctx.beginPath(); ctx.moveTo(X-S*0.35,Y); ctx.lineTo(X+S*0.35*Math.cos(a),Y+S*0.35*Math.sin(a)*0.6); ctx.stroke(); } ctx.restore();
+}
+function client(n, r){
+  prism(n.x+0.2,n.y+0.2,0,1.2,1.2,0.1*r,C.client);                 // laptop base
+  const s=[iso(n.x+0.2,n.y+0.2,0.1*r), iso(n.x+1.4,n.y+0.2,0.1*r), iso(n.x+1.4,n.y+0.2,1.0*r), iso(n.x+0.2,n.y+0.2,1.0*r)];
+  poly(s, C.client[2]); const inset=[iso(n.x+0.3,n.y+0.2,0.2*r), iso(n.x+1.3,n.y+0.2,0.2*r), iso(n.x+1.3,n.y+0.2,0.9*r), iso(n.x+0.3,n.y+0.2,0.9*r)]; poly(inset,'#EDE9FF');
+}
+function queueBox(n, count, alpha){
+  // waiting requests stack up as a column of dark cubes on top of the load balancer
+  if(alpha<=0.01) return; ctx.save(); ctx.globalAlpha=alpha;
+  for(let i=0;i<Math.round(count);i++){ prism(n.x+0.5, n.y+0.5, 0.4+i*QSTEP, 0.6, 0.6, QSTEP*0.8, ['#4A5060','#2A2E38','#1F2430']); }
+  ctx.restore();
+}
+
+// ---------- routes (iso floor polylines) ----------
+const Z=0.12;
+function route(a, b){ const [x0,y0]=CEN(a), [x1,y1]=CEN(b); return PORTRAIT ? [[x0,y0],[x1,y0],[x1,y1]] : [[x0,y0],[x0+(x1-x0)*0.5,y0],[x0+(x1-x0)*0.5,y1],[x1,y1]]; }
+function polyLen(P){ let L=0; for(let i=1;i<P.length;i++) L+=Math.hypot(P[i][0]-P[i-1][0],P[i][1]-P[i-1][1]); return L; }
+function along(P,u){ const L=polyLen(P)*clamp(u); let acc=0; for(let i=1;i<P.length;i++){ const s=Math.hypot(P[i][0]-P[i-1][0],P[i][1]-P[i-1][1]); if(acc+s>=L){ const k=(L-acc)/s; return [lerp(P[i-1][0],P[i][0],k), lerp(P[i-1][1],P[i][1],k)]; } acc+=s; } return P[P.length-1]; }
+function drawRoute(P, color, width, alpha, dash){
+  ctx.save(); ctx.globalAlpha=alpha; ctx.strokeStyle=color; ctx.lineWidth=width; ctx.lineJoin='round'; if(dash) ctx.setLineDash(dash);
+  ctx.beginPath(); P.forEach((p,i)=>{ const [X,Y]=iso(p[0],p[1],Z); i?ctx.lineTo(X,Y):ctx.moveTo(X,Y); }); ctx.stroke(); ctx.restore();
+}
+function packet(P,u,color,size=1){ if(u<=0||u>=1) return; const [x,y]=along(P,u); const [X,Y]=iso(x,y,0.45);
+  ctx.save(); ctx.fillStyle=color; ctx.shadowColor=color; ctx.shadowBlur=18; ctx.beginPath(); ctx.arc(X,Y,S*0.16*size,0,Math.PI*2); ctx.fill(); ctx.restore();
+  ctx.fillStyle='#FFFFFF'; ctx.beginPath(); ctx.arc(X-S*0.05*size,Y-S*0.05*size,S*0.05*size,0,Math.PI*2); ctx.fill(); }
+
+const R = { c_lb:route('client','lb'), lb_a2:route('lb','api2'), lb_a1:route('lb','api1'), lb_a3:route('lb','api3'), lb_a4:route('lb','api4'),
+            a2_cache:route('api2','cache'), a2_db:route('api2','db'), a1_cache:route('api1','cache'), a3_cache:route('api3','cache'), a4_cache:route('api4','cache') };
+const rev = P=>P.slice().reverse();
+const surgeRng = mulberry32(4242); const SURGE = Array.from({length:26},(_,i)=>({t0:14.0+i*0.13+surgeRng()*0.05, srv: i%4}));
+
+function renderAt(t){
+  t=((t%DURATION)+DURATION)%DURATION; TEXTS=[];
+  ctx.setTransform(1,0,0,1,0,0); ctx.globalAlpha=1; ctx.fillStyle=C.bg; ctx.fillRect(0,0,W,H);
+  // iso floor grid
+  ctx.save(); ctx.strokeStyle=C.grid; ctx.lineWidth=1.5; const gA=seg(t,0,0.8); ctx.globalAlpha=gA;
+  for(let i=-6;i<=22;i++){ let [a,b]=iso(i,-6), [c,d]=iso(i,22); ctx.beginPath(); ctx.moveTo(a,b); ctx.lineTo(c,d); ctx.stroke(); [a,b]=iso(-6,i); [c,d]=iso(22,i); ctx.beginPath(); ctx.moveTo(a,b); ctx.lineTo(c,d); ctx.stroke(); }
+  ctx.restore();
+  // title band
+  ctx.fillStyle=C.ink; ctx.fillRect(0,0,W,PORTRAIT?330:190); ctx.fillStyle='#FFB23F'; ctx.fillRect(0,PORTRAIT?330:190,W,10);
+  const tx=PORTRAIT?W/2:SAFE.l, al=PORTRAIT?'center':'left';
+  text('Why the second read is faster', tx, PORTRAIT?205:110, {size:PORTRAIT?60:64, weight:800, color:'#FFFFFF', align:al, alpha:seg(t,0.2,0.8)*(1-seg(t,13.4,13.8))});
+  text('What happens when traffic spikes', tx, PORTRAIT?205:110, {size:PORTRAIT?56:64, weight:800, color:'#FFFFFF', align:al, alpha:seg(t,13.8,14.3)});
+  text(PORTRAIT?'CACHE-ASIDE · AUTOSCALING':'SYSTEM DESIGN · CACHE-ASIDE · AUTOSCALING', tx, PORTRAIT?280:160, {size:24, weight:700, color:'#FFB23F', align:al, alpha:seg(t,0.4,1.0)});
+
+  // links (drawn on the floor before blocks)
+  const linkA = seg(t,1.4,2.2);
+  for(const k of ['c_lb','lb_a1','lb_a2','lb_a3','a1_cache','a2_cache','a3_cache','a2_db']) drawRoute(R[k], C.link, Math.max(3,S*0.06), linkA, [S*0.18,S*0.14]);
+  const a4 = backOut(seg(t,15.6,16.3));
+  if(a4>0){ drawRoute(R.lb_a4, C.link, Math.max(3,S*0.06), seg(t,15.6,16.0), [S*0.18,S*0.14]); drawRoute(R.a4_cache, C.link, Math.max(3,S*0.06), seg(t,15.6,16.0), [S*0.18,S*0.14]); }
+
+  // active path highlights
+  const hl=(P,a)=>drawRoute(P,'#5B8CFF',Math.max(5,S*0.09),a*0.55);
+  if(t>3 && t<11) { hl(R.c_lb, seg(t,3,3.3)*(1-seg(t,10.6,11))); hl(R.lb_a2, seg(t,3.6,3.9)*(1-seg(t,10.6,11))); }
+  if(t>4.6 && t<11) hl(R.a2_cache, seg(t,4.6,4.9)*(1-seg(t,10.6,11)));
+  if(t>6.2 && t<11) drawRoute(R.a2_db,'#E5484D',Math.max(5,S*0.09),0.5*seg(t,6.2,6.5)*(1-seg(t,10.6,11)));
+  if(t>11 && t<14) { hl(R.c_lb, seg(t,11,11.3)*(1-seg(t,13.6,14))); hl(R.lb_a2, seg(t,11.3,11.6)*(1-seg(t,13.6,14))); drawRoute(R.a2_cache,'#2FB344',Math.max(5,S*0.09),0.55*seg(t,11.9,12.2)*(1-seg(t,13.6,14))); }
+
+  // components, painter's order by depth (x+y)
+  const QMAX = PORTRAIT ? 4 : 7; const surgeQ = t<14 ? 0 : (t<15.9 ? QMAX*easeOut(seg(t,14.0,15.6)) : QMAX*(1-ease(seg(t,16.0,17.4))));
+  const order = Object.keys(N).sort((a,b)=>(N[a].x+N[a].y)-(N[b].x+N[b].y));
+  const shown = {client:0.2, lb:0.35, api1:0.5, api2:0.6, api3:0.7, cache:0.9, db:1.0};
+  for(const k of order){
+    const n=N[k]; const r = k==='api4' ? a4 : rise(k,t,shown[k]); if(r<=0.001) continue;
+    shadowAt(n.x+0.1,n.y+0.1,1.4,1.4, 0.18*clamp(r));
+    if(k==='client') client(n,r); else if(k==='lb'){ balancer(n,r); queueBox(n, surgeQ, seg(t,13.9,14.3)*(1-seg(t,17.3,17.7))); }
+    else if(k==='db') database(n,r); else if(k==='cache') cache(n,r, (t>9.4&&t<10.2)?1:0);
+    else server(n,r, (k==='api2' && t>3.9 && t<13.8) ? t : (t>14 ? t : 0));
+  }
+  // labels (horizontal, outside volumes)
+  for(const k of Object.keys(N)){ const n=N[k]; const r = k==='api4'?a4:rise(k,t,shown[k]); if(r<=0.01) continue;
+    const lbl = (k==='api4' ? 'API 4 (added)' : n.label);
+    if(PORTRAIT && k==='lb'){ const [X,Y]=iso(n.x+1.6,n.y+0.4,0); text(lbl, X + S*0.3, Y - S*0.1, {size:28, weight:700, color:C.ink, align:'left', alpha:clamp(r)}); }
+    else if(!PORTRAIT && k.startsWith('api')){ const [X,Y]=iso(n.x+1.6,n.y+0.8,0); text(lbl, X + S*0.25, Y - S*0.35, {size:28, weight:700, color:C.ink, align:'left', alpha:clamp(r)}); }
+    else { const [X,Y]=iso(n.x+0.8,n.y+1.6,0); text(lbl, X, Y + S*0.55, {size:28, weight:700, color:C.ink, alpha:clamp(r)}); } }
+
+  // ---- request 1: miss -> DB -> cache write -> response ----
+  const p1 = (a,b)=>ease(seg(t,a,b));
+  packet(R.c_lb, p1(3.0,3.8), C.req); packet(R.lb_a2, p1(3.8,4.6), C.req); packet(R.a2_cache, p1(4.6,5.4), C.req);
+  const cacheXY = iso(CEN('cache')[0], CEN('cache')[1], 1.9);
+  chip('MISS', cacheXY[0], cacheXY[1], C.miss, seg(t,5.4,5.7)*(1-seg(t,7.6,8.0)));
+  packet(rev(R.a2_cache), p1(5.6,6.2), C.miss, 0.8);
+  packet(R.a2_db, p1(6.3,7.2), C.req);
+  const dbXY = iso(CEN('db')[0], CEN('db')[1], 2.0);
+  chip('QUERY', dbXY[0], dbXY[1], '#178C7E', seg(t,7.2,7.5)*(1-seg(t,8.4,8.8)));
+  packet(rev(R.a2_db), p1(7.6,8.5), C.resp);
+  packet(R.a2_cache, p1(8.6,9.4), C.resp, 0.8);           // write-back to cache
+  chip('STORED', cacheXY[0], cacheXY[1], '#D9483A', seg(t,9.4,9.7)*(1-seg(t,10.6,11.0)));
+  packet(rev(R.lb_a2), p1(9.0,9.8), C.resp); packet(rev(R.c_lb), p1(9.8,10.6), C.resp);
+  // ---- request 2: hit ----
+  packet(R.c_lb, p1(11.0,11.4), C.req); packet(R.lb_a2, p1(11.4,11.8), C.req); packet(R.a2_cache, p1(11.8,12.2), C.req);
+  chip('HIT', cacheXY[0], cacheXY[1], C.hit, seg(t,12.2,12.4)*(1-seg(t,13.4,13.8)));
+  packet(rev(R.a2_cache), p1(12.3,12.7), C.resp); packet(rev(R.lb_a2), p1(12.7,13.1), C.resp); packet(rev(R.c_lb), p1(13.1,13.5), C.resp);
+
+  // hop counter panel
+  const panelX = PORTRAIT ? W/2 : SAFE.r, panelY = PORTRAIT ? 1406 : 874, pal = PORTRAIT ? 'center' : 'right';
+  text('Read 1: miss, extra database round trip', panelX, panelY-(PORTRAIT?46:44), {size:PORTRAIT?32:32, weight:600, color:C.miss, align:pal, font:MONO, alpha:seg(t,10.4,10.8)*(1-seg(t,13.8,14.2))});
+  text('Read 2: hit, database untouched', panelX, panelY, {size:PORTRAIT?32:32, weight:600, color:'#1F8F33', align:pal, font:MONO, alpha:seg(t,13.2,13.5)*(1-seg(t,13.8,14.2))});
+
+  // ---- surge: many requests, queue fills, API 4 added ----
+  for(const s of SURGE){ const u=ease(seg(t,s.t0,s.t0+0.7)); packet(R.c_lb,u,C.req,0.7);
+    const routeTo = (t>16.2) ? [R.lb_a1,R.lb_a2,R.lb_a3,R.lb_a4][s.srv] : [R.lb_a1,R.lb_a2,R.lb_a3][s.srv%3];
+    const start = Math.max(s.t0+0.7, t>16.2 ? 16.2 + (s.t0-14)*0.35 : 99); packet(routeTo, ease(seg(t,start,start+0.6)), C.req, 0.7); }
+  const lbXY = iso(CEN('lb')[0], CEN('lb')[1], 0.6+Math.max(1,Math.round(surgeQ))*QSTEP);
+  const lbTop = iso(CEN('lb')[0], CEN('lb')[1], 0.9);
+  chip(t<16.0 ? 'QUEUE BUILDING' : 'QUEUE DRAINING', PORTRAIT ? lbTop[0]-S*2.4 : lbXY[0], PORTRAIT ? lbTop[1]-S*0.6 : lbXY[1]-S*0.55, t<16.0 ? '#D98C1C' : C.hit, seg(t,14.6,15.0)*(1-seg(t,17.2,17.6)), 24);
+  text('Illustrative timing, not measured latency', PORTRAIT?W/2:SAFE.r, PORTRAIT?1452:160, {size:PORTRAIT?24:22, weight:500, color:PORTRAIT?C.sub:'#9AA0AE', align:PORTRAIT?'center':'right', alpha:seg(t,1.0,1.6)});
+  const f=Math.max(1-seg(t,0,0.3), seg(t,17.7,18)); if(f>0){ ctx.globalAlpha=f; ctx.fillStyle=C.bg; ctx.fillRect(0,0,W,H); ctx.globalAlpha=1; }
+}
+
+window.__scene = { duration:DURATION, fps:FPS, width:W, height:H, renderAt,
+  ready:(document.fonts?document.fonts.ready:Promise.resolve()),
+  events:[{t:0.2,sfx:'pop',gain:0.4},{t:3.0,sfx:'click',gain:0.5},{t:5.4,sfx:'thud',gain:0.6},{t:7.2,sfx:'tick',gain:0.5},
+          {t:9.4,sfx:'tick',gain:0.5},{t:10.6,sfx:'pop',gain:0.5},{t:12.2,sfx:'chime',gain:0.6},{t:13.5,sfx:'pop',gain:0.5},
+          {t:14.0,sfx:'swell',gain:0.6},{t:15.6,sfx:'riser',gain:0.7},{t:16.2,sfx:'whoosh',gain:0.5}],
+  texts:(t)=>{renderAt(t); return TEXTS.slice();} };
+if(Q.get('capture')!=='1'){ const t0=performance.now(); const loop=(n)=>{renderAt(((n-t0)/1000)%DURATION); requestAnimationFrame(loop);}; requestAnimationFrame(loop); }
+else renderAt(0);
+</script>
+</body>
+</html>

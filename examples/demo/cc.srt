@@ -1,0 +1,73 @@
+1
+00:00:00,300 --> 00:00:02,800
+A sale starts. Everyone taps Buy
+at the same moment.
+
+2
+00:00:02,900 --> 00:00:04,500
+The workers choke. Orders time out.
+
+3
+00:00:04,600 --> 00:00:07,900
+Here the checkout API calls a worker
+and holds the shopper until it finishes.
+
+4
+00:00:08,000 --> 00:00:11,000
+Payment, stock, receipt: the shopper
+waits through every slow step.
+
+5
+00:00:11,100 --> 00:00:12,400
+Fine for one order. Not for a rush.
+
+6
+00:00:12,500 --> 00:00:14,300
+Now put a queue between them.
+
+7
+00:00:14,400 --> 00:00:17,400
+The API drops the order in the queue
+and answers at once: accepted.
+
+8
+00:00:17,500 --> 00:00:20,900
+A free worker picks it up
+and does the slow part later.
+
+9
+00:00:21,000 --> 00:00:23,900
+Same spike. This time every order
+is accepted in a moment.
+
+10
+00:00:24,000 --> 00:00:25,500
+The extra load waits in the queue.
+
+11
+00:00:25,600 --> 00:00:28,400
+A backlog, not an outage.
+And we can add another worker.
+
+12
+00:00:28,500 --> 00:00:31,100
+The queue shrinks as fast
+as the workers can safely go.
+
+13
+00:00:31,200 --> 00:00:34,600
+Every message gets processed,
+at a pace the system can handle,
+
+14
+00:00:34,700 --> 00:00:37,500
+until the queue is empty again.
+
+15
+00:00:37,600 --> 00:00:40,600
+The cost: the work finishes later,
+so the receipt email may arrive later.
+
+16
+00:00:40,700 --> 00:00:42,700
+Accept now. Work later.

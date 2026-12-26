@@ -1,0 +1,1 @@
+{"title": "Why a queue saves the checkout", "logline": "A sale spike crashes a synchronous checkout; a message queue turns the same spike into a backlog that workers drain at a safe pace.", "topic": "Message queues and asynchronous processing (system design)", "poster_t": 27.0, "gif_start": 21.0, "gif_len": 8, "bed_db": -20, "aspect": "16:9"}

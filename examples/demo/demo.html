@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Why a queue saves the checkout - system design demo</title>
+<style>
+  html,body{margin:0;height:100%;background:#F5F3EE;display:flex;align-items:center;justify-content:center;overflow:hidden}
+  canvas{max-width:100vw;max-height:100vh;display:block}
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script>
+/* Demo film for bytebytego-system-design-style. 43 s, picture only (captions come from cc.srt).
+   A1 0-4.6     Hook: a sale spike floods a synchronous checkout; workers overload, requests time out.
+   A2 4.6-12.5  Setup: one order without a queue; the shopper waits for the whole job.
+   A3 12.5-21   Mechanism: a queue rises; the API accepts at once, a worker pulls the message later.
+   A4 21-31     Turn: the spike again; the queue fills, a third worker is added.
+   A5 31-37.5   Payoff: the backlog drains.
+   A6 37.5-43   Out: the trade-off, the work finishes later.
+   Generic component names, no vendors. Timing is illustrative, not measured. */
+const Q = new URLSearchParams(location.search);
+const PORTRAIT = Q.get('aspect') === '9:16';
+const W = PORTRAIT ? 1080 : 1920, H = PORTRAIT ? 1920 : 1080;
+const cv = document.getElementById('stage'); cv.width = W; cv.height = H; const ctx = cv.getContext('2d');
+const DURATION = 43, FPS = 30;
+const SAFE = PORTRAIT ? {l:72,r:1008,t:140,b:1700} : {l:96,r:1824,t:72,b:988};
+const BAND = PORTRAIT ? 330 : 190;
+const FONT = '"Inter","Helvetica Neue",Arial,sans-serif', MONO = '"JetBrains Mono","DejaVu Sans Mono",Menlo,Consolas,monospace';
+const C = { bg:'#F5F3EE', grid:'#E3DFD6', ink:'#1F2430', sub:'#5C6270', link:'#B9B3A6',
+  compute:['#7FA4FF','#5B8CFF','#3E68D8'], hot:['#FFB0A8','#F0645A','#C8433A'], db:['#5FD6C6','#22B8A6','#178C7E'],
+  lb:['#FFD27A','#FFB23F','#D98C1C'], client:['#B4A8FF','#8E7CFF','#6A58D9'], lane:['#E9E5DC','#D7D1C4','#BDB6A6'], msg:['#5A6070','#3A3F4C','#262A33'],
+  req:'#1F2430', err:'#E5484D', ok:'#2FB344', amber:'#D98C1C' };
+const clamp=(v,a=0,b=1)=>Math.max(a,Math.min(b,v)), lerp=(a,b,u)=>a+(b-a)*u, seg=(t,a,b)=>clamp((t-a)/(b-a));
+const ease=u=>u<.5?4*u*u*u:1-Math.pow(-2*u+2,3)/2, easeOut=u=>1-Math.pow(1-u,3);
+const backOut=u=>{const c=1.70158;return 1+(c+1)*Math.pow(u-1,3)+c*Math.pow(u-1,2);};
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;}}
+function mix(c1,c2,k){ const p=s=>[1,3,5].map(i=>parseInt(s.slice(i,i+2),16)); const a=p(c1), b=p(c2); return '#'+a.map((v,i)=>Math.round(lerp(v,b[i],k)).toString(16).padStart(2,'0')).join(''); }
+const mixFaces=(A,B,k)=>A.map((c,i)=>mix(c,B[i],clamp(k)));
+
+// ---------- isometric projection; camera = animated (S, OX, OY) ----------
+const COS=Math.cos(Math.PI/6), SIN=Math.sin(Math.PI/6);
+let S=60, OX=0, OY=0;
+const iso=(x,y,z=0)=>[OX+(x-y)*COS*S, OY+(x+y)*SIN*S-z*S];
+// flow space (u = along the pipeline, v = across it) -> iso grid. Landscape flows screen-right; portrait flows down.
+const F = PORTRAIT ? (u,v)=>[u*0.75+v*0.55+4, u*0.75-v*0.55+4] : (u,v)=>[u*1.0+v+6, v-u*1.0+20];
+const NODES = {
+  users:{u:0,v:0,label:'Shoppers',kind:'client'}, api:{u:3.6,v:0,label:'Checkout API',kind:'api'},
+  queue:{u:7.0,v:0,label:'Order queue',kind:'queue'},
+  w1:{u:10.6,v:-2.6,label:'Worker 1',kind:'worker'}, w2:{u:10.6,v:0,label:'Worker 2',kind:'worker'}, w3:{u:10.6,v:2.6,label:'Worker 3',kind:'worker'},
+  db:{u:14.2,v:0,label:'Orders DB',kind:'db'} };
+for(const k in NODES){ const n=NODES[k]; const [x,y]=F(n.u,n.v); n.x=x-0.8; n.y=y-0.8; }
+const CEN=k=>[NODES[k].x+0.8, NODES[k].y+0.8];
+function fitFor(keys){
+  const pts=[]; for(const k of keys){ const n=NODES[k]; const ext=n.kind==='queue'?1.6:0; for(const [dx,dy] of [[-ext,-ext],[1.6+ext,1.6+ext],[-ext,1.6+ext],[1.6+ext,-ext]]){ const X=(n.x+dx-(n.y+dy))*COS, Y=(n.x+dx+n.y+dy)*SIN; pts.push([X,Y],[X,Y-2.2]); } }
+  const xs=pts.map(p=>p[0]), ys=pts.map(p=>p[1]); const minX=Math.min(...xs), maxX=Math.max(...xs), minY=Math.min(...ys), maxY=Math.max(...ys);
+  const box = PORTRAIT ? {l:120,r:960,t:BAND+150,b:1400} : {l:150,r:1770,t:BAND+110,b:830};
+  const s=Math.min((box.r-box.l)/(maxX-minX),(box.b-box.t)/(maxY-minY), PORTRAIT?140:130);
+  return { S:s, OX:box.l+((box.r-box.l)-(maxX-minX)*s)/2-minX*s, OY:box.t+((box.b-box.t)-(maxY-minY)*s)/2-minY*s };
+}
+const ALL=Object.keys(NODES);
+const SHOTS = { wide:fitFor(ALL), front:fitFor(['users','api','queue','w2']), back:fitFor(['api','queue','w1','w2','w3','db']) };
+const CAM=[[0,'wide'],[13.6,'wide'],[14.6,'front'],[16.8,'front'],[17.8,'wide'],[43,'wide']];
+function camera(t){ let i=0; while(i<CAM.length-2 && t>CAM[i+1][0]) i++; const a=SHOTS[CAM[i][1]], b=SHOTS[CAM[i+1][1]], k=ease(seg(t,CAM[i][0],CAM[i+1][0]));
+  S=Math.exp(lerp(Math.log(a.S),Math.log(b.S),k)); OX=lerp(a.OX,b.OX,k); OY=lerp(a.OY,b.OY,k); }
+
+// ---------- primitives ----------
+function poly(pts,fill,stroke){ ctx.beginPath(); pts.forEach((p,i)=>i?ctx.lineTo(...p):ctx.moveTo(...p)); ctx.closePath(); ctx.fillStyle=fill; ctx.fill(); if(stroke){ctx.strokeStyle=stroke; ctx.lineWidth=1.5; ctx.stroke();} }
+function prism(x,y,z,w,d,h,[top,left,right]){
+  const A=iso(x,y+d,z), B=iso(x+w,y+d,z), Cc=iso(x+w,y,z), Bt=iso(x+w,y+d,z+h), At=iso(x,y+d,z+h), Ct=iso(x+w,y,z+h), Dt=iso(x,y,z+h);
+  poly([A,B,Bt,At],left); poly([B,Cc,Ct,Bt],right); poly([Dt,Ct,Bt,At],top); }
+function shadowAt(x,y,w,d,a=0.18){ ctx.save(); ctx.globalAlpha=a; poly([iso(x+0.15,y+0.25),iso(x+w+0.25,y+0.25),iso(x+w+0.25,y+d+0.3),iso(x+0.15,y+d+0.3)],'#7A7262'); ctx.restore(); }
+function isoEllipse(cx,cy,z,r){ const [X,Y]=iso(cx,cy,z); ctx.beginPath(); ctx.ellipse(X,Y,r*1.2247*S,r*0.7071*S,0,0,Math.PI*2); }
+let TEXTS=[];
+function text(str,x,y,{size=30,weight=600,color=C.ink,align='center',alpha=1,font=FONT}={}){
+  if(alpha<=0.01) return 0; ctx.save(); ctx.globalAlpha=alpha; ctx.font=`${weight} ${size}px ${font}`; ctx.fillStyle=color; ctx.textAlign=align; ctx.textBaseline='middle'; ctx.fillText(str,x,y);
+  const w=ctx.measureText(str).width; ctx.restore(); const x0=align==='center'?x-w/2:align==='right'?x-w:x; if(alpha>=0.45) TEXTS.push({text:str,x:x0,y:y-size*0.6,w,h:size*1.2}); return w; }
+function chip(str,x,y,bg,alpha,size=28){
+  if(alpha<=0.01) return; const pop=0.85+0.15*backOut(clamp(alpha)); ctx.save(); ctx.globalAlpha=alpha; ctx.font=`800 ${size}px ${FONT}`; const w=ctx.measureText(str).width+30, h=size+18;
+  ctx.translate(x,y); ctx.scale(pop,pop); ctx.shadowColor='rgba(0,0,0,0.18)'; ctx.shadowBlur=10; ctx.shadowOffsetY=3; ctx.fillStyle=bg; ctx.beginPath(); ctx.roundRect(-w/2,-h/2,w,h,h/2); ctx.fill(); ctx.restore();
+  text(str,x,y,{size,weight:800,color:'#FFFFFF',alpha}); }
+
+// ---------- components ----------
+function server(n,r,act,hot,shake){
+  const faces=mixFaces(C.compute,C.hot,hot), jx=shake*0.06*Math.sin(act*53), jy=shake*0.06*Math.cos(act*41);
+  for(let i=0;i<3;i++){ prism(n.x+0.1+jx,n.y+0.1+jy,i*0.55*r,1.4,1.4,0.45*r,faces);
+    for(let j=0;j<3;j++){ const [X,Y]=iso(n.x+1.5+jx,n.y+0.35+j*0.3+jy,i*0.55*r+0.22*r); ctx.fillStyle=(act>0 && j===((i+Math.floor(act*8))%3))?(hot>0.5?'#FFE08A':'#B6FF8F'):'#DDE7FF'; ctx.beginPath(); ctx.arc(X,Y,Math.max(2,S*0.05),0,Math.PI*2); ctx.fill(); } } }
+function database(n,r,glow){
+  const cx=n.x+0.8, cy=n.y+0.8, rad=0.7;
+  for(let i=0;i<3;i++){ const z0=i*0.5*r, z1=z0+0.42*r; const [X0,Y0]=iso(cx,cy,z0), [X1,Y1]=iso(cx,cy,z1);
+    ctx.beginPath(); ctx.ellipse(X0,Y0,rad*1.2247*S,rad*0.7071*S,0,0,Math.PI); ctx.lineTo(X1-rad*1.2247*S,Y1); ctx.ellipse(X1,Y1,rad*1.2247*S,rad*0.7071*S,0,Math.PI,0,true); ctx.closePath();
+    const g=ctx.createLinearGradient(X0-rad*1.22*S,0,X0+rad*1.22*S,0); g.addColorStop(0,C.db[1]); g.addColorStop(1,C.db[2]); ctx.fillStyle=g; ctx.fill();
+    isoEllipse(cx,cy,z1,rad); ctx.fillStyle=i===2&&glow>0?mix(C.db[0],'#FFFFFF',glow*0.6):C.db[0]; ctx.fill(); } }
+function apiBox(n,r,act,hot){ // gateway slab + one server stack
+  prism(n.x+0.1,n.y+0.1,0,1.4,1.4,0.3*r,C.lb); const faces=mixFaces(C.compute,C.hot,hot);
+  prism(n.x+0.3,n.y+0.3,0.3*r,1.0,1.0,0.9*r,faces);
+  for(let j=0;j<3;j++){ const [X,Y]=iso(n.x+1.3,n.y+0.5+j*0.25,0.3*r+0.45*r); ctx.fillStyle=act>0&&j===Math.floor(act*8)%3?'#B6FF8F':'#DDE7FF'; ctx.beginPath(); ctx.arc(X,Y,Math.max(2,S*0.045),0,Math.PI*2); ctx.fill(); } }
+function phones(n,r,wait){
+  for(const [dx,dy] of [[0.05,0.55],[0.55,0.05],[0.75,0.85]]){ prism(n.x+dx,n.y+dy,0,0.55,0.18,1.0*r,C.client); const s=[iso(n.x+dx+0.06,n.y+dy+0.18,0.12*r),iso(n.x+dx+0.49,n.y+dy+0.18,0.12*r),iso(n.x+dx+0.49,n.y+dy+0.18,0.9*r),iso(n.x+dx+0.06,n.y+dy+0.18,0.9*r)]; poly(s,'#EDE9FF'); }
+  if(wait>0){ const [X,Y]=iso(n.x+0.8,n.y+0.8,2.3); ctx.save(); ctx.globalAlpha=clamp(wait*3); ctx.strokeStyle='#D7D1C4'; ctx.lineWidth=S*0.12; ctx.beginPath(); ctx.arc(X,Y,S*0.42,0,7); ctx.stroke();
+    ctx.strokeStyle=C.amber; ctx.lineCap='round'; ctx.beginPath(); ctx.arc(X,Y,S*0.42,-Math.PI/2,-Math.PI/2+wait*Math.PI*2); ctx.stroke(); ctx.restore(); } }
+// queue: a lane of floor tiles along the flow; messages are dark cubes, head (index 0) nearest the workers
+const LANE=8, ROWS=3;
+function slotUV(k){ const n=NODES.queue, col=k%LANE, row=Math.floor(k/LANE); return [n.u+1.45-col*0.42, n.v+(row-1)*0.48]; }
+function queueLane(r,count,glow){
+  const n=NODES.queue; if(r<=0.01) return;
+  for(let c=LANE-1;c>=0;c--) for(let row=ROWS-1;row>=0;row--){ const [u,v]=slotUV(row*LANE+c), [x,y]=F(u,v); prism(x-0.2,y-0.2,0,0.4,0.4,0.08*r,glow>0?mixFaces(C.lane,C.lb,glow*0.6):C.lane); }
+  const items=[]; for(let k=0;k<Math.min(count,LANE*ROWS);k++){ const [u,v]=slotUV(k), [x,y]=F(u,v); items.push([x,y,k]); }
+  items.sort((a,b)=>(a[0]+a[1])-(b[0]+b[1])); for(const [x,y,k] of items){ const pop=k===count-1?backOut(clamp((count%1)||1)):1; prism(x-0.15,y-0.15,0.08,0.3,0.3,0.3*pop,C.msg); } }
+
+// ---------- routes in flow space (straight segments stay straight after projection) ----------
+const Z=0.12;
+function route(a,b){ const A=NODES[a], B=NODES[b], um=(A.u+B.u)/2; return [[A.u,A.v],[um,A.v],[um,B.v],[B.u,B.v]].map(([u,v])=>F(u,v)); }
+function polyLen(P){ let L=0; for(let i=1;i<P.length;i++) L+=Math.hypot(P[i][0]-P[i-1][0],P[i][1]-P[i-1][1]); return L; }
+function along(P,u){ const L=polyLen(P)*clamp(u); let acc=0; for(let i=1;i<P.length;i++){ const s=Math.hypot(P[i][0]-P[i-1][0],P[i][1]-P[i-1][1]); if(acc+s>=L){ const k=s?(L-acc)/s:0; return [lerp(P[i-1][0],P[i][0],k),lerp(P[i-1][1],P[i][1],k)]; } acc+=s; } return P[P.length-1]; }
+function drawRoute(P,color,width,alpha,dash){ if(alpha<=0.01) return; ctx.save(); ctx.globalAlpha=alpha; ctx.strokeStyle=color; ctx.lineWidth=width; ctx.lineJoin='round'; if(dash) ctx.setLineDash(dash);
+  ctx.beginPath(); P.forEach((p,i)=>{ const [X,Y]=iso(p[0],p[1],Z); i?ctx.lineTo(X,Y):ctx.moveTo(X,Y); }); ctx.stroke(); ctx.restore(); }
+function packet(P,u,color,size=1,alpha=1){ if(u<=0||u>=1||alpha<=0.01) return; const [x,y]=along(P,u); const [X,Y]=iso(x,y,0.45);
+  ctx.save(); ctx.globalAlpha=alpha; ctx.fillStyle=color; ctx.shadowColor=color; ctx.shadowBlur=16; ctx.beginPath(); ctx.arc(X,Y,S*0.16*size,0,Math.PI*2); ctx.fill(); ctx.shadowBlur=0;
+  ctx.fillStyle='#FFFFFF'; ctx.beginPath(); ctx.arc(X-S*0.05*size,Y-S*0.05*size,S*0.05*size,0,Math.PI*2); ctx.fill(); ctx.restore(); }
+const rev=P=>P.slice().reverse();
+const R={ u_api:route('users','api'), api_w1:route('api','w1'), api_w2:route('api','w2'), api_q:route('api','queue'),
+  q_w1:route('queue','w1'), q_w2:route('queue','w2'), q_w3:route('queue','w3'), w1_db:route('w1','db'), w2_db:route('w2','db'), w3_db:route('w3','db') };
+// the queue head sits at the lane's front tile, so pulls start there
+const HEAD=F(...slotUV(0)); for(const k of ['q_w1','q_w2','q_w3']) R[k][0]=HEAD.slice();
+const QW={w1:R.q_w1,w2:R.q_w2,w3:R.q_w3}, WD={w1:R.w1_db,w2:R.w2_db,w3:R.w3_db};
+
+// ---------- the hook spike (synchronous): requests pile onto the workers and time out ----------
+const rng=mulberry32(77);
+const HOOK=Array.from({length:22},(_,i)=>({t0:0.35+i*0.075+rng()*0.05, w:i%2?'w1':'w2'}));
+// ---------- the real spike (with the queue): deterministic FIFO simulation ----------
+const SPIKE=Array.from({length:24},(_,i)=>({t0:21.6+i*0.15+rng()*0.06}));
+const LEG=0.45, WORK=0.75, DBLEG=0.35, CYCLE=LEG+WORK+DBLEG;  // illustrative timing
+const JOBS=[]; (function simulate(){
+  const free={w1:21.0,w2:21.0,w3:25.6}; // worker 3 joins at 25.6 s
+  SPIKE.forEach((m,i)=>{ const arrive=m.t0+0.5+0.5; let best=null; for(const w of ['w1','w2','w3']){ const s=Math.max(arrive,free[w]); if(!best||s<best.s-1e-6) best={w,s}; }
+    free[best.w]=best.s+CYCLE; JOBS.push({i,arrive,pull:best.s,w:best.w}); }); })();
+const DRAINED=Math.max(...JOBS.map(j=>j.pull));
+function queueCount(t){
+  if(t<15.6) return 0; if(t<21) return t<17.6?1:0;                      // A3: one message waits ~2 s
+  let n=0; for(const j of JOBS){ if(t>=j.arrive && t<j.pull) n++; } return n; }
+
+const EVENTS=[];
+function renderAt(t){
+  t=clamp(t,0,DURATION-1e-6); TEXTS=[]; camera(t);
+  ctx.setTransform(1,0,0,1,0,0); ctx.globalAlpha=1; ctx.fillStyle=C.bg; ctx.fillRect(0,0,W,H);
+  // floor grid
+  ctx.save(); ctx.strokeStyle=C.grid; ctx.lineWidth=1.5; for(let i=-10;i<=40;i++){ let [a,b]=iso(i,-10),[c,d]=iso(i,40); ctx.beginPath(); ctx.moveTo(a,b); ctx.lineTo(c,d); ctx.stroke(); [a,b]=iso(-10,i); [c,d]=iso(40,i); ctx.beginPath(); ctx.moveTo(a,b); ctx.lineTo(c,d); ctx.stroke(); } ctx.restore();
+
+  const qr=backOut(seg(t,12.7,13.4)), w3r=backOut(seg(t,25.6,26.2));
+  const direct=1-seg(t,12.6,13.0), viaQ=seg(t,13.2,13.7), lw=Math.max(3,S*0.06), dash=[S*0.18,S*0.14];
+  drawRoute(R.u_api,C.link,lw,1,dash);
+  drawRoute(R.api_w1,C.link,lw,direct,dash); drawRoute(R.api_w2,C.link,lw,direct,dash);
+  drawRoute(R.api_q,C.link,lw,viaQ,dash); drawRoute(R.q_w1,C.link,lw,viaQ,dash); drawRoute(R.q_w2,C.link,lw,viaQ,dash);
+  drawRoute(R.q_w3,C.link,lw,seg(t,25.8,26.2),dash); drawRoute(R.w3_db,C.link,lw,seg(t,25.8,26.2),dash);
+  drawRoute(R.w1_db,C.link,lw,1,dash); drawRoute(R.w2_db,C.link,lw,1,dash);
+  // active-path highlights (55 % accent under the dashed link)
+  const hl=(P,a,col='#5B8CFF')=>drawRoute(P,col,Math.max(5,S*0.09),a*0.5);
+  if(t>5.2&&t<12.2){ const a=seg(t,5.2,5.5)*(1-seg(t,11.8,12.2)); hl(R.u_api,a); hl(R.api_w2,a); hl(R.w2_db,a*seg(t,8.6,8.9)); }
+  if(t>14.4&&t<20.6){ const a=seg(t,14.4,14.7)*(1-seg(t,20.2,20.6)); hl(R.u_api,a); hl(R.api_q,a); hl(R.q_w1,a*seg(t,17.4,17.7)); hl(R.w1_db,a*seg(t,18.9,19.2)); }
+
+  // ---- hook: synchronous overload ----
+  const hookHot=seg(t,1.0,1.9)*(1-seg(t,4.2,5.0));
+  // ---- components in painter's order ----
+  const shown={users:0.0,api:0.08,queue:99,w1:0.16,w2:0.22,w3:99,db:0.3};
+  const order=ALL.slice().sort((a,b)=>(NODES[a].x+NODES[a].y)-(NODES[b].x+NODES[b].y));
+  const qc=queueCount(t);
+  for(const k of order){ const n=NODES[k];
+    const r = k==='queue'?qr : k==='w3'?w3r : backOut(seg(t,shown[k],shown[k]+0.5)); if(r<=0.001) continue;
+    if(k!=='queue') shadowAt(n.x+0.1,n.y+0.1,1.4,1.4,0.18*clamp(r));
+    if(k==='users') phones(n,r, t>5.4&&t<11.6 ? seg(t,5.6,11.0) : t>14.2&&t<15.6 ? seg(t,14.3,15.4)*0.18 : 0);
+    else if(k==='api') apiBox(n,r, t>0.4&&t<4 || t>5.6&&t<11.5 || t>14.6&&t<16 || t>21.6&&t<26.5 ? t : 0, hookHot*0.6);
+    else if(k==='queue') queueLane(r,qc, t>21.8&&t<26.5?0.5+0.5*Math.sin(t*7):0);
+    else if(k==='db') database(n,r, t>9.0&&t<9.8 ? 1-Math.abs(t-9.4)/0.4 : 0);
+    else { const busy = (k==='w2'&&t>6.8&&t<9.1) || (k==='w1'&&t>17.8&&t<19.2) || (t>21.5&&t<DRAINED+CYCLE&&JOBS.some(j=>j.w===k&&t>=j.pull&&t<j.pull+CYCLE));
+      server(n,r, busy||(t<4.4&&k!=='w3')?t:0, k!=='w3'?hookHot:0, k!=='w3'?hookHot*seg(t,1.3,1.8)*(1-seg(t,3.2,3.8)):0); } }
+  // labels: workers to the right of their stack, others below
+  for(const k of ALL){ const n=NODES[k]; const r=k==='queue'?qr:k==='w3'?w3r:backOut(seg(t,shown[k],shown[k]+0.5)); if(r<=0.05) continue;
+    const lbl = k==='w3' ? 'Worker 3 (added)' : n.label;
+    if(n.kind==='worker'&&!PORTRAIT){ const [X,Y]=iso(n.x+1.6,n.y+0.8,0); ctx.font=`700 28px ${FONT}`; const lw=ctx.measureText(lbl).width; text(lbl,X+S*0.55,Y-S*0.35,{size:28,weight:700,align:'left',alpha:clamp(r)*clamp((SAFE.r-(X+S*0.55+lw))/30)}); }
+    else if(k==='queue'){ const [x,y]=F(...slotUV(LANE*2+LANE-1)); const [X,Y]=iso(x,y,0); text(lbl,X,Y+S*0.75,{size:28,weight:700,alpha:clamp(r)}); }
+    else { const [X,Y]=iso(n.x+0.8,n.y+1.6,0); text(lbl,X,Y+S*0.55,{size:28,weight:700,alpha:clamp(r)}); } }
+
+  // ---- A1 hook packets ----
+  for(const h of HOOK){ packet(R.u_api,ease(seg(t,h.t0,h.t0+0.55)),C.req,0.75); packet(h.w==='w1'?R.api_w1:R.api_w2,ease(seg(t,h.t0+0.55,h.t0+1.25)),C.req,0.75); }
+  for(let i=0;i<10;i++){ const t0=2.3+i*0.12; packet(rev(R.api_w1.length?R.u_api:R.u_api),ease(seg(t,t0,t0+0.7)),C.err,0.75); }
+  const wXY=iso(...CEN('w1'),2.3), w2XY=iso(...CEN('w2'),2.3), uXY=iso(...CEN('users'),2.0);
+  chip('OVERLOADED',(wXY[0]+w2XY[0])/2+S*1.6,(wXY[1]+w2XY[1])/2-S*0.2,C.err,seg(t,1.6,1.9)*(1-seg(t,4.0,4.4)));
+  chip('TIMEOUT',uXY[0],uXY[1]-S*0.6,C.err,seg(t,2.9,3.2)*(1-seg(t,4.1,4.5)));
+
+  // ---- A2 one synchronous order ----
+  const p=(a,b)=>ease(seg(t,a,b));
+  packet(R.u_api,p(5.6,6.2),C.req); packet(R.api_w2,p(6.2,6.8),C.req);
+  const w2top=iso(...CEN('w2'),2.2); chip('PROCESSING',w2top[0]-S*2.2,w2top[1]+S*0.3,C.compute[2],seg(t,6.8,7.1)*(1-seg(t,8.8,9.1)),26);
+  packet(R.w2_db,p(8.6,9.2),C.req); packet(rev(R.w2_db),p(9.5,10.0),C.ok); packet(rev(R.api_w2),p(10.0,10.6),C.ok); packet(rev(R.u_api),p(10.6,11.1),C.ok);
+  chip('STILL WAITING',uXY[0],uXY[1]-S*0.6,C.amber,seg(t,8.0,8.3)*(1-seg(t,10.9,11.2)),26);
+  chip('DONE',uXY[0],uXY[1]-S*0.6,C.ok,seg(t,11.1,11.3)*(1-seg(t,12.0,12.4)),26);
+
+  // ---- A3 with a queue: accept now, work later ----
+  packet(R.u_api,p(14.4,14.9),C.req); packet(R.api_q,p(14.9,15.6),C.req);
+  packet(rev(R.u_api),p(15.0,15.5),C.ok,0.8);
+  chip('ACCEPTED',uXY[0],uXY[1]-S*0.6,C.ok,seg(t,15.5,15.7)*(1-seg(t,17.0,17.4)),26);
+  const qXY=iso(...F(NODES.queue.u,NODES.queue.v),1.4); chip('QUEUED',qXY[0],qXY[1]-S*0.4,C.ink,seg(t,15.6,15.8)*(1-seg(t,17.2,17.5)),26);
+  packet(R.q_w1,p(17.6,18.2),C.req); const w1top=iso(...CEN('w1'),2.2);
+  chip('PROCESSING',w1top[0]-S*2.2,w1top[1]+S*0.3,C.compute[2],seg(t,18.2,18.4)*(1-seg(t,19.3,19.6)),26);
+  packet(R.w1_db,p(19.0,19.5),C.ok);
+
+  // ---- A4/A5 spike with the queue ----
+  for(const m of SPIKE){ packet(R.u_api,ease(seg(t,m.t0,m.t0+0.5)),C.req,0.7); packet(R.api_q,ease(seg(t,m.t0+0.5,m.t0+1.0)),C.req,0.7); packet(rev(R.u_api),ease(seg(t,m.t0+0.55,m.t0+1.0)),C.ok,0.55,0.8); }
+  for(const j of JOBS){ packet(QW[j.w],ease(seg(t,j.pull,j.pull+LEG)),C.req,0.7); packet(WD[j.w],ease(seg(t,j.pull+LEG+WORK,j.pull+CYCLE)),C.ok,0.6); }
+  chip('ALL ACCEPTED',uXY[0],uXY[1]-S*0.6,C.ok,seg(t,22.4,22.7)*(1-seg(t,26.6,27.0)),26);
+  const backlog=seg(t,23.0,23.3)*(1-seg(t,DRAINED-0.3,DRAINED));
+  chip(t<27.5?'BACKLOG GROWING':'BACKLOG SHRINKING',qXY[0],qXY[1]-S*0.4,t<27.5?C.amber:C.compute[2],backlog,26);
+  const w3top=iso(...CEN('w3'),2.2); chip('+1 WORKER',w3top[0],w3top[1]+S*2.9,C.ok,seg(t,26.0,26.3)*(1-seg(t,28.6,29.0)),26);
+  chip('QUEUE EMPTY',qXY[0],qXY[1]-S*0.4,C.ok,seg(t,DRAINED+0.1,DRAINED+0.4)*(1-seg(t,37.0,37.4)),26);
+
+  // ---- title band: one main phrase per act ----
+  ctx.fillStyle=C.ink; ctx.fillRect(0,0,W,BAND); ctx.fillStyle='#FFB23F'; ctx.fillRect(0,BAND,W,10);
+  const tx=PORTRAIT?W/2:SAFE.l, al=PORTRAIT?'center':'left', ty=PORTRAIT?205:114;
+  const TITLES=[[0,4.6,'Why do checkouts crash in a sale?'],[4.6,12.5,'Without a queue, the shopper waits'],[12.5,21,'Add a queue: accept now, work later'],[21,31.2,'The spike becomes a backlog'],[31.2,37.6,'Then the workers catch up'],[37.6,43,'The trade-off: done later, not now']];
+  for(const [a,b,s] of TITLES){ const k=seg(t,a,a+0.35)*(1-seg(t,b-0.25,b)); if(k>0){ ctx.save(); ctx.beginPath(); ctx.rect(0,0,W,BAND); ctx.clip(); text(s,tx,ty+(1-easeOut(k))*30,{size:PORTRAIT?56:64,weight:800,color:'#FFFFFF',align:al,alpha:k}); ctx.restore(); } }
+  text('SYSTEM DESIGN · MESSAGE QUEUES',tx,PORTRAIT?280:166,{size:24,weight:700,color:'#FFB23F',align:al,alpha:1});
+  if(!PORTRAIT) text('Illustrative timing · one region · retries not shown',SAFE.r,166,{size:22,weight:500,color:'#9AA0AE',align:'right',alpha:1});
+  // fades
+  const f=Math.max(1-seg(t,0,0.25),seg(t,DURATION-0.5,DURATION)); if(f>0){ ctx.globalAlpha=f; ctx.fillStyle=C.bg; ctx.fillRect(0,0,W,H); ctx.globalAlpha=1; }
+}
+// sound spotting (canonical synth_sfx names)
+EVENTS.push({t:0.35,sfx:'swell',gain:0.6},{t:1.6,sfx:'thud',gain:0.8},{t:2.9,sfx:'thud',gain:0.6},{t:4.6,sfx:'whoosh',gain:0.4},
+  {t:5.6,sfx:'click',gain:0.6},{t:6.8,sfx:'tick',gain:0.5},{t:8.0,sfx:'pop',gain:0.4},{t:9.4,sfx:'tick',gain:0.5},{t:11.1,sfx:'chime',gain:0.5},
+  {t:12.5,sfx:'whoosh',gain:0.4},{t:12.7,sfx:'riser',gain:0.4},{t:13.4,sfx:'pop',gain:0.6},{t:14.4,sfx:'click',gain:0.6},{t:15.5,sfx:'chime',gain:0.55},{t:15.6,sfx:'pop',gain:0.5},
+  {t:17.6,sfx:'click',gain:0.5},{t:19.5,sfx:'tick',gain:0.5},{t:21.0,sfx:'whoosh',gain:0.4},{t:21.6,sfx:'swell',gain:0.6},{t:22.4,sfx:'chime',gain:0.5},
+  {t:25.6,sfx:'riser',gain:0.4},{t:26.0,sfx:'pop',gain:0.7},{t:31.2,sfx:'whoosh',gain:0.4},{t:DRAINED+0.1,sfx:'chime',gain:0.6},{t:37.6,sfx:'whoosh',gain:0.4});
+for(const j of JOBS) if(j.i%3===0) EVENTS.push({t:+j.pull.toFixed(3),sfx:'tick',gain:0.3});
+window.__scene={duration:DURATION,fps:FPS,width:W,height:H,renderAt,ready:(document.fonts?document.fonts.ready:Promise.resolve()),events:EVENTS,
+  texts:(t)=>{renderAt(t); return TEXTS.slice();}, drained:DRAINED};
+if(Q.get('capture')!=='1'){ const t0=performance.now(); const loop=(n)=>{renderAt(((n-t0)/1000)%DURATION); requestAnimationFrame(loop);}; requestAnimationFrame(loop); }
+else renderAt(0);
+</script>
+</body>
+</html>
